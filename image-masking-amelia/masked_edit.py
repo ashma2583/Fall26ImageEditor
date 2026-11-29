@@ -13,15 +13,21 @@ from datasets import load_dataset
 from diffusers import (
     AutoencoderKL,
     EulerAncestralDiscreteScheduler,
+    StableDiffusionInpaintPipeline,
     UNet2DConditionModel,
 )
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps
 from torch import nn
 from torch.utils.data import DataLoader
 from torchvision import transforms
 from torchvision.transforms import InterpolationMode
 from tqdm.auto import tqdm
-from transformers import CLIPTextModel, CLIPTokenizer
+from transformers import (
+    CLIPSegForImageSegmentation,
+    CLIPSegProcessor,
+    CLIPTextModel,
+    CLIPTokenizer,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -29,6 +35,8 @@ sys.path.insert(0, str(ROOT))
 from models.baseline import InstructPix2PixModel  # noqa: E402
 
 BASE = "timbrooks/instruct-pix2pix"
+CLIPSEG = "CIDAS/clipseg-rd64-refined"
+INPAINT = "stable-diffusion-v1-5/stable-diffusion-inpainting"
 
 
 def get_device():
@@ -291,23 +299,73 @@ def encode_text(c, text):
     return c["text_encoder"](ids)[0]
 
 
+def work_size(w, h, long_side):
+    scale = long_side / max(w, h)
+    nw = max(8, int(round(w * scale / 8)) * 8)
+    nh = max(8, int(round(h * scale / 8)) * 8)
+    return nw, nh
+
+
+@torch.no_grad()
+def text_to_mask(image, region, threshold=0.4, grow=8):
+    processor = CLIPSegProcessor.from_pretrained(CLIPSEG)
+    model = CLIPSegForImageSegmentation.from_pretrained(CLIPSEG).eval()
+    inputs = processor(text=[region], images=[image.convert("RGB")], padding=True, return_tensors="pt")
+    logits = model(**inputs).logits
+    logits = logits.reshape(-1, *logits.shape[-2:])[:1]
+    prob = torch.sigmoid(logits)[None].float()
+    prob = F.interpolate(prob, size=(image.height, image.width), mode="bilinear", align_corners=False)
+    m = (prob > threshold).float()
+    if m.sum() == 0:
+        raise ValueError(
+            f'Nothing matched "{region}". Try different words or a lower --threshold (for example 0.3).'
+        )
+    if grow > 0:
+        m = F.max_pool2d(m, kernel_size=2 * grow + 1, stride=1, padding=grow)
+    return Image.fromarray((m[0, 0].numpy() * 255).astype(np.uint8))
+
+
+def erase_region(img, mask, ring=15):
+    arr = np.array(img).astype(np.float32)
+    inside = np.array(mask) > 127
+    wide = np.array(mask.filter(ImageFilter.MaxFilter(2 * ring + 1))) > 127
+    around = wide & ~inside
+    color = arr[around].mean(axis=0) if around.any() else arr.mean(axis=(0, 1))
+    arr[inside] = color
+    return Image.fromarray(arr.clip(0, 255).astype(np.uint8))
+
+
 @torch.no_grad()
 def masked_edit(c, image, mask, instruction, steps=30, text_guidance=7.5,
-                image_guidance=1.5, seed=0, size=256, enforce=True):
+                image_guidance=1.5, seed=0, long_side=512, enforce=True, feather=3,
+                erase=False):
     unet, vae, sched = c["unet"], c["vae"], c["scheduler"]
     device, dtype = unet.device, unet.dtype
     sf = vae.config.scaling_factor
     use_channel = unet.config.in_channels == 9
 
-    image = image.convert("RGB").resize((size, size), Image.BICUBIC)
-    mask = mask.convert("L").resize((size, size), Image.NEAREST)
+    orig = image.convert("RGB")
+    W, H = orig.size
+    full_mask = mask.convert("L")
+    if full_mask.size != (W, H):
+        full_mask = full_mask.resize((W, H), Image.NEAREST)
 
-    x = (torch.from_numpy(np.array(image)).float().div(127.5).sub(1)
-         .permute(2, 0, 1)[None].to(device, dtype))
-    m_px = torch.from_numpy((np.array(mask) > 127).astype(np.float32))[None, None].to(device, dtype)
+    nw, nh = work_size(W, H, long_side)
+    work_img = orig.resize((nw, nh), Image.BICUBIC)
+    work_mask = full_mask.resize((nw, nh), Image.NEAREST).point(lambda p: 255 if p > 127 else 0)
 
-    img_lat = vae.encode(x).latent_dist.mode()
-    src = img_lat * sf
+    def to_tensor(pil):
+        return (torch.from_numpy(np.array(pil)).float().div(127.5).sub(1)
+                .permute(2, 0, 1)[None].to(device, dtype))
+
+    m_px = torch.from_numpy((np.array(work_mask) > 127).astype(np.float32))[None, None].to(device, dtype)
+
+    orig_lat = vae.encode(to_tensor(work_img)).latent_dist.mode()
+    if erase:
+        img_lat = vae.encode(to_tensor(erase_region(work_img, work_mask))).latent_dist.mode()
+    else:
+        img_lat = orig_lat
+    src = orig_lat * sf
     m = F.interpolate(m_px, size=img_lat.shape[-2:], mode="nearest")
 
     img_cat = torch.cat([img_lat, img_lat, torch.zeros_like(img_lat)])
@@ -335,7 +393,50 @@ def masked_edit(c, image, mask, instruction, steps=30, text_guidance=7.5,
 
     out = vae.decode(latents / sf).sample
     out = (out / 2 + 0.5).clamp(0, 1)[0].permute(1, 2, 0).float().cpu().numpy()
-    return Image.fromarray((out * 255).astype(np.uint8))
+    result = Image.fromarray((out * 255).astype(np.uint8)).resize((W, H), Image.LANCZOS)
+
+    blend = full_mask.point(lambda p: 255 if p > 127 else 0)
+    if feather > 0:
+        blend = blend.filter(ImageFilter.GaussianBlur(feather))
+    return Image.composite(result, orig, blend)
+
+
+def inpaint_edit(image, mask, prompt, model_id=INPAINT, steps=30, guidance=7.5,
+                 seed=0, long_side=512, feather=3):
+    device = get_device()
+    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    pipe = StableDiffusionInpaintPipeline.from_pretrained(
+        model_id, torch_dtype=dtype, safety_checker=None, requires_safety_checker=False
+    ).to(device)
+    pipe.enable_attention_slicing()
+
+    orig = image.convert("RGB")
+    W, H = orig.size
+    full_mask = mask.convert("L")
+    if full_mask.size != (W, H):
+        full_mask = full_mask.resize((W, H), Image.NEAREST)
+
+    nw, nh = work_size(W, H, long_side)
+    work_img = orig.resize((nw, nh), Image.BICUBIC)
+    work_mask = full_mask.resize((nw, nh), Image.NEAREST).point(lambda p: 255 if p > 127 else 0)
+
+    generator = torch.Generator().manual_seed(seed)
+    out = pipe(
+        prompt=prompt,
+        image=work_img,
+        mask_image=work_mask,
+        height=nh,
+        width=nw,
+        num_inference_steps=steps,
+        guidance_scale=guidance,
+        generator=generator,
+    ).images[0]
+    result = out.resize((W, H), Image.LANCZOS)
+
+    blend = full_mask.point(lambda p: 255 if p > 127 else 0)
+    if feather > 0:
+        blend = blend.filter(ImageFilter.GaussianBlur(feather))
+    return Image.composite(result, orig, blend)
 
 
 def main():
@@ -355,27 +456,73 @@ def main():
 
     ed = sub.add_parser("edit")
     ed.add_argument("--image", default=str(here / "image.jpg"))
-    ed.add_argument("--mask", default=str(here / "mask.png"))
-    ed.add_argument("--instruction", default="add a white dog on the rug")
+    ed.add_argument("--region", default=None)
+    ed.add_argument("--change_to", default=None)
+    ed.add_argument("--mask", default=None)
+    ed.add_argument("--instruction", default=None)
     ed.add_argument("--unet", default=None)
     ed.add_argument("--model_id", default=BASE)
     ed.add_argument("--out", default=str(here / "masked_out.png"))
     ed.add_argument("--steps", type=int, default=30)
-    ed.add_argument("--size", type=int, default=256)
+    ed.add_argument("--size", type=int, default=512)
     ed.add_argument("--seed", type=int, default=0)
+    ed.add_argument("--text_guidance", type=float, default=7.5)
+    ed.add_argument("--image_guidance", type=float, default=1.5)
+    ed.add_argument("--threshold", type=float, default=0.4)
+    ed.add_argument("--grow", type=int, default=8)
+    ed.add_argument("--feather", type=float, default=3)
     ed.add_argument("--no_enforce", action="store_true")
+    ed.add_argument("--erase", action="store_true")
+    ed.add_argument("--engine", choices=["instruct", "inpaint"], default="instruct")
+    ed.add_argument("--inpaint_model", default=INPAINT)
 
     args = ap.parse_args()
     if args.cmd == "train":
         train(args)
+        return
+
+    image = ImageOps.exif_transpose(Image.open(args.image)).convert("RGB")
+    out_path = Path(args.out)
+
+    if args.mask:
+        mask = Image.open(args.mask)
+    elif args.region:
+        mask = text_to_mask(image, args.region, args.threshold, args.grow)
+        mask_path = out_path.with_name(out_path.stem + "_mask.png")
+        mask.save(mask_path)
+        print(f"saved mask {mask_path}")
     else:
-        comps = load_components(args.unet, args.model_id)
-        result = masked_edit(
-            comps, Image.open(args.image), Image.open(args.mask), args.instruction,
-            steps=args.steps, seed=args.seed, size=args.size, enforce=not args.no_enforce,
+        ap.error("give --region (words describing where to edit) or --mask (a mask file)")
+
+    if args.engine == "inpaint":
+        prompt = args.change_to or args.instruction
+        if not prompt:
+            ap.error("give --change_to (what should appear in the masked area)")
+        result = inpaint_edit(
+            image, mask, prompt, args.inpaint_model,
+            steps=args.steps, guidance=args.text_guidance, seed=args.seed,
+            long_side=args.size, feather=args.feather,
         )
-        result.save(args.out)
-        print(f"saved {args.out}")
+        result.save(out_path)
+        print(f"saved {out_path} at {result.size[0]}x{result.size[1]} (input was {image.size[0]}x{image.size[1]})")
+        return
+
+    if args.instruction:
+        instruction = args.instruction
+    elif args.change_to:
+        instruction = f"turn {args.region or 'it'} into {args.change_to}"
+    else:
+        ap.error("give --change_to (what to change it to) or --instruction (a full sentence)")
+
+    comps = load_components(args.unet, args.model_id)
+    result = masked_edit(
+        comps, image, mask, instruction,
+        steps=args.steps, text_guidance=args.text_guidance, image_guidance=args.image_guidance,
+        seed=args.seed, long_side=args.size, enforce=not args.no_enforce, feather=args.feather,
+        erase=args.erase,
+    )
+    result.save(out_path)
+    print(f"saved {out_path} at {result.size[0]}x{result.size[1]} (input was {image.size[0]}x{image.size[1]})")
 
 
 if __name__ == "__main__":
