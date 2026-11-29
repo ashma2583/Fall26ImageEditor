@@ -1,7 +1,7 @@
 # General editing stage: filtered UltraEdit pairs before MagicBrush fine-tuning.
 experiment:
-  name: ip2p_sd_general256_300k
-  output_dir: checkpoints/ip2p_sd_general256_300k
+  name: ip2p_sd_general256_300k_b32
+  output_dir: checkpoints/ip2p_sd_general256_300k_b32
 
 model:
   type: baseline
@@ -31,8 +31,8 @@ evaluation:
   at_epoch_end: true
 
 training:
-  batch_size: 16
-  gradient_accumulation_steps: 4
+  batch_size: 32
+  gradient_accumulation_steps: 2
   epochs: 3
   save_every_epochs: 1
   learning_rate: 5.0e-5

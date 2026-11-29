@@ -314,6 +314,9 @@ def train(config, resume_from=None, epochs_override=None):
         evaluate_baseline(model, evaluation_examples, output_dir, config,
                           start_epoch, global_step, precision)
         last_evaluation_step = global_step
+    progress_total = ((max_samples + batch_size - 1) // batch_size
+                      if data_settings.get("streaming", False) and max_samples is not None
+                      else None)
     for epoch in range(start_epoch + 1, final_epoch + 1):
         epoch_start = perf_counter()
         if device.type == "cuda":
@@ -327,7 +330,7 @@ def train(config, resume_from=None, epochs_override=None):
         skipped_steps = 0
         reached_max_steps = False
         evaluation_seconds = 0.0
-        for batch in tqdm(loader, desc=f"Epoch {epoch}/{final_epoch}"):
+        for batch in tqdm(loader, desc=f"Epoch {epoch}/{final_epoch}", total=progress_total):
             source = batch["source"].to(device)
             target = batch["target"].to(device)
             autocast = (torch.autocast(device_type=device.type, dtype=autocast_dtype)
