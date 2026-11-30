@@ -1,11 +1,19 @@
 import os
 import re
 import math
+import threading
+from functools import partial
 from itertools import islice
+from pathlib import Path
+
+import numpy as np
 import torch
 from datasets import Image, load_dataset
 from torchvision import transforms
 
+
+# The turn-1 image cache sits under MDST_OUTPUT_ROOT on the cluster, beside checkpoints.
+CACHE_DIR = Path(os.environ.get("MDST_OUTPUT_ROOT") or Path(__file__).resolve().parent) / "data"
 
 EDIT_CATEGORIES = (
     "Add",
@@ -158,8 +166,9 @@ def load_magicbrush(resolution=256, streaming=False, name="osunlp/MagicBrush", i
 
     for split in dataset:
         if include_original and streaming:
+            load_originals = partial(_first_turn_sources, name, split, resolution)
             dataset[split] = dataset[split].map(
-                _streaming_preprocess_with_original(to_tensor), batched=True, batch_size=16,
+                _streaming_preprocess_with_original(to_tensor, load_originals), batched=True, batch_size=16,
                 remove_columns=["img_id", "turn_index", "source_img", "mask_img", "target_img"],
             )
         elif include_original:
@@ -172,26 +181,55 @@ def load_magicbrush(resolution=256, streaming=False, name="osunlp/MagicBrush", i
     return dataset["train"], dataset["test"]
 
 
-def _streaming_preprocess_with_original(to_tensor):
-    # MagicBrush stores each session's turns consecutively, turn 1 first, so the
-    # original is the most recent turn-1 source. This relies on sequential map
-    # calls, which holds for DataLoader(num_workers=0).
-    state = {"img_id": None, "original": None}
+def _first_turn_sources(name, split, resolution):
+    """Return {img_id: uint8 [3, H, W]} of each session's turn-1 source, cached on disk."""
+    path = CACHE_DIR / f"{name.replace('/', '_')}_{split}_originals_{resolution}.pt"
+    if path.is_file():
+        return torch.load(path)
+    print(f"Collecting turn-1 images for {name} {split}; cached at {path}")
+    rows = load_dataset(
+        name,
+        data_files={split: f"data/{split}-*"},
+        streaming=True,
+        token=os.getenv("HF_TOKEN"),
+        verification_mode="no_checks",
+    )[split].select_columns(["img_id", "turn_index", "source_img"])
+    resize = transforms.Resize((resolution, resolution))
+    originals = {}
+    for row in rows:
+        if row["turn_index"] == 1:
+            image = np.array(resize(row["source_img"].convert("RGB")))
+            originals[row["img_id"]] = torch.from_numpy(image).permute(2, 0, 1).contiguous()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A per-process name, so concurrent jobs never write the same partial file.
+    partial_path = path.with_suffix(f".{os.getpid()}.partial")
+    torch.save(originals, partial_path)
+    partial_path.replace(path)
+    return originals
+
+
+def _streaming_preprocess_with_original(to_tensor, load_originals):
+    # A streamed dataset reads its shards in parallel threads and a shuffle reorders
+    # them, so a session's turns do not arrive together. Each turn's original is
+    # looked up by img_id instead, from a table built once behind a lock.
+    originals = {}
+    lock = threading.Lock()
 
     def preprocess(batch):
+        with lock:
+            if not originals:
+                originals.update(load_originals())
         out = {"source": [], "target": [], "original": [], "instruction": []}
-        rows = zip(batch["img_id"], batch["turn_index"], batch["source_img"],
-                   batch["target_img"], batch["instruction"])
-        for img_id, turn, source_img, target_img, instruction in rows:
-            source = to_tensor(source_img)
-            if turn == 1:
-                state["img_id"], state["original"] = img_id, source
-            elif state["img_id"] != img_id:
-                # A session split across shards; its turn 1 was never seen.
+        rows = zip(batch["img_id"], batch["source_img"], batch["target_img"], batch["instruction"])
+        for img_id, source_img, target_img, instruction in rows:
+            original = originals.get(img_id)
+            if original is None:
+                # A session with no turn 1 in this split.
                 continue
-            out["source"].append(source)
+            out["source"].append(to_tensor(source_img))
             out["target"].append(to_tensor(target_img))
-            out["original"].append(state["original"])
+            # Same values as to_tensor: ToTensor's x / 255, then Normalize(0.5, 0.5).
+            out["original"].append(original.float() / 127.5 - 1.0)
             out["instruction"].append(instruction)
         return out
 

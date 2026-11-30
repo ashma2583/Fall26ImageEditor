@@ -38,7 +38,11 @@ def choose_device(configured):
 
 @torch.inference_mode()
 def prepare_conditioning(model, source, instruction):
-    """Encode the instruction and source once for all guidance combinations."""
+    """Encode the instruction and source once for all guidance combinations.
+
+    source is a PIL image, or the latents sample_image returned for an earlier
+    turn, which skips the VAE round trip between turns.
+    """
     device = next(model.unet.parameters()).device
     dtype = next(model.unet.parameters()).dtype
     input_ids = model.tokenizer(
@@ -50,12 +54,16 @@ def prepare_conditioning(model, source, instruction):
     ).input_ids.to(device)
     text_hidden = model.text_encoder(input_ids)[0]
 
-    vae_dtype = next(model.vae.parameters()).dtype
-    pixels = torch.from_numpy(np.asarray(source, dtype=np.float32).copy())
-    pixels = pixels.permute(2, 0, 1).unsqueeze(0).to(device=device, dtype=vae_dtype)
-    pixels = pixels / 127.5 - 1.0
-    source_latents = model.vae.encode(pixels).latent_dist.mode()
-    source_latents = source_latents.to(dtype)
+    if torch.is_tensor(source):
+        # Sampled latents are scaled; the source condition is the unscaled latent.
+        source_latents = (source / model.vae.config.scaling_factor).to(device=device, dtype=dtype)
+    else:
+        vae_dtype = next(model.vae.parameters()).dtype
+        pixels = torch.from_numpy(np.asarray(source, dtype=np.float32).copy())
+        pixels = pixels.permute(2, 0, 1).unsqueeze(0).to(device=device, dtype=vae_dtype)
+        pixels = pixels / 127.5 - 1.0
+        # Unscaled, matching how the source is encoded in training.
+        source_latents = model.vae.encode(pixels).latent_dist.mode().to(dtype)
     image_conditions = torch.cat(
         [source_latents, source_latents, torch.zeros_like(source_latents)], dim=0
     )
@@ -63,8 +71,13 @@ def prepare_conditioning(model, source, instruction):
 
 
 @torch.inference_mode()
-def sample_image(model, conditioning, steps, instruction_scale, source_scale, seed, progress=True):
-    """Iteratively denoise with InstructPix2Pix dual classifier-free guidance."""
+def sample_image(model, conditioning, steps, instruction_scale, source_scale, seed, progress=True,
+                 return_latents=False):
+    """Iteratively denoise with InstructPix2Pix dual classifier-free guidance.
+
+    With return_latents=True, also returns the final scaled latents, which
+    prepare_conditioning accepts as the next turn's source.
+    """
     device = next(model.unet.parameters()).device
     dtype = next(model.unet.parameters()).dtype
     text_hidden, image_conditions = conditioning
@@ -92,13 +105,17 @@ def sample_image(model, conditioning, steps, instruction_scale, source_scale, se
             guided_prediction, timestep, latents, generator=generator
         ).prev_sample
 
+    sampled = latents
     if dtype == torch.float16 and model.vae.config.force_upcast:
-        model.vae.to(dtype=torch.float32)
+        # Skip the cast when already float32; diffusers warns on every call.
+        if next(model.vae.parameters()).dtype != torch.float32:
+            model.vae.to(dtype=torch.float32)
         latents = latents.float()
     decoded = model.vae.decode(latents / model.vae.config.scaling_factor).sample
     decoded = (decoded.float() / 2 + 0.5).clamp(0, 1)
     array = (decoded[0].permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
-    return Image.fromarray(array)
+    image = Image.fromarray(array)
+    return (image, sampled) if return_latents else image
 
 
 def checkpoint_from_config(config):

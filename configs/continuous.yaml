@@ -1,6 +1,8 @@
 experiment:
-  name: magicbrush_continuous
-  output_dir: checkpoints/magicbrush_continuous
+  # v2: trains on every multi-turn example. checkpoints/magicbrush_continuous
+  # holds the first run, which skipped about 40% of turns 2 and 3.
+  name: magicbrush_continuous_v2
+  output_dir: checkpoints/magicbrush_continuous_v2
 
 model:
   type: continuous
