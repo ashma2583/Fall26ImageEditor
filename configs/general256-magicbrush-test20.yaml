@@ -1,0 +1,15 @@
+dataset_name: osunlp/MagicBrush
+split: test
+examples: 20
+selection_seed: 2026
+checkpoint_epoch: 3
+reference_model: timbrooks/instruct-pix2pix
+output_dir: magicbrush-test20-ip2p-comparison
+steps: 30
+settings:
+  - name: standard
+    instruction_guidance: 7.5
+    source_guidance: 1.5
+  - name: preserve
+    instruction_guidance: 5.0
+    source_guidance: 2.0
