@@ -438,6 +438,133 @@ def inpaint_edit(image, mask, prompt, model_id=INPAINT, steps=30, guidance=7.5,
         blend = blend.filter(ImageFilter.GaussianBlur(feather))
     return Image.composite(result, orig, blend)
 
+def binary_full_mask(mask, size):
+    """The mask exactly as masked_edit uses it: resized to the image, then 0/255."""
+    mask = mask.convert("L")
+    if mask.size != size:
+        mask = mask.resize(size, Image.NEAREST)
+    return mask.point(lambda p: 255 if p > 127 else 0)
+
+
+def red_overlay(image, mask):
+    tint = Image.blend(image, Image.new("RGB", image.size, (255, 0, 0)), 0.5)
+    return Image.composite(tint, image, mask)
+
+
+def side_by_side(images, height=None):
+    height = height or images[0].height
+    images = [im.resize((round(im.width * height / im.height), height)) for im in images]
+    sheet = Image.new("RGB", (sum(im.width for im in images), height), "white")
+    x = 0
+    for im in images:
+        sheet.paste(im, (x, 0))
+        x += im.width
+    return sheet
+
+
+def change_report(out, orig, full_mask, feather):
+    """Mean change inside the mask, and mean/max change fully outside the feathered edge."""
+    diff = np.abs(np.asarray(out, np.float32) - np.asarray(orig, np.float32)).mean(axis=2)
+    inside = np.asarray(full_mask) > 127
+    blend = full_mask.filter(ImageFilter.GaussianBlur(feather)) if feather > 0 else full_mask
+    outside = np.asarray(blend) == 0
+    out_mean = float(diff[outside].mean()) if outside.any() else 0.0
+    out_max = float(diff[outside].max()) if outside.any() else 0.0
+    return float(diff[inside].mean()), out_mean, out_max
+
+
+def run_tests(args, ap):
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    image = ImageOps.exif_transpose(Image.open(args.image)).convert("RGB")
+
+    if args.mask:
+        mask = Image.open(args.mask)
+    elif args.region:
+        mask = text_to_mask(image, args.region, args.threshold, args.grow)
+        mask.save(out_dir / "0_region_mask.png")
+        print(f'[0] mask from region "{args.region}" saved')
+    else:
+        ap.error("give --region (words describing where to edit) or --mask (a mask file)")
+
+    if args.instruction:
+        instruction = args.instruction
+    elif args.change_to:
+        instruction = f"turn {args.region or 'it'} into {args.change_to}"
+    else:
+        ap.error("give --change_to (what to change it to) or --instruction (a full sentence)")
+
+    # Test 1: does the mask cover the right area? (no editing model needed)
+    if mask.size != image.size:
+        print(f"[1] WARNING: mask is {mask.size} but image is {image.size}; masked_edit "
+              "stretches it to fit, so it may not line up. Check the overlay.")
+    full_mask = binary_full_mask(mask, image.size)
+    red_overlay(image, full_mask).save(out_dir / "1_overlay.png")
+    coverage = np.mean(np.asarray(full_mask) > 127)
+    print(f"[1] overlay saved; mask covers {coverage:.1%} of the image")
+    if coverage == 0:
+        print("    FAIL: the mask is empty")
+        sys.exit(1)
+    if args.overlay_only:
+        return
+
+    comps = load_components(args.unet, args.model_id)
+    print("instruction:", instruction)
+    kw = dict(steps=args.steps, text_guidance=args.text_guidance,
+              image_guidance=args.image_guidance, seed=args.seed, long_side=args.size,
+              enforce=not args.no_enforce, feather=args.feather, erase=args.erase)
+
+    # Test 2: nothing outside the mask should change, and something inside should
+    failed = False
+    out = masked_edit(comps, image, mask, instruction, **kw)
+    out.save(out_dir / "2_edit.png")
+    inside, outside, worst = change_report(out, image, full_mask, args.feather)
+    print(f"[2] inside change {inside:6.2f}   outside mean {outside:5.2f}   "
+          f"outside max {worst:5.1f}   (output {out.width}x{out.height})")
+    if out.size != image.size:
+        print("    FAIL: output size differs from the input")
+        failed = True
+    if worst != 0:
+        print("    FAIL: pixels outside the mask changed")
+        failed = True
+    if inside < 1.0:
+        print("    note: almost no change inside the mask; the edit may not have happened")
+
+    # Test 3: with the mask vs. the whole image editable
+    whole = Image.new("L", image.size, 255)
+    whole_out = masked_edit(comps, image, whole, instruction, **{**kw, "erase": False})
+    side_by_side([image, out, whole_out]).save(out_dir / "3_masked_vs_whole.png")
+    print("[3] saved input | with mask | whole image editable")
+
+    # Test 4: --erase off vs. on
+    erase_off = masked_edit(comps, image, mask, instruction, **{**kw, "erase": False})
+    erase_on = masked_edit(comps, image, mask, instruction, **{**kw, "erase": True})
+    side_by_side([image, erase_off, erase_on]).save(out_dir / "4_erase_off_vs_on.png")
+    print("[4] saved input | erase off | erase on")
+
+    # Test 5: guidance sweep
+    if not args.skip_sweep:
+        image_scales = [float(v) for v in args.image_scales.split(",")]
+        text_scales = [float(v) for v in args.text_scales.split(",")]
+        grid = tw = th = None
+        for r, ig in enumerate(image_scales):
+            for c, tg in enumerate(text_scales):
+                cell = masked_edit(comps, image, mask, instruction,
+                                   **{**kw, "image_guidance": ig, "text_guidance": tg})
+                cell.thumbnail((args.thumb, args.thumb))
+                if grid is None:
+                    tw, th = cell.size
+                    grid = Image.new("RGB", (tw * len(text_scales), th * len(image_scales)),
+                                     "white")
+                grid.paste(cell, (c * tw, r * th))
+                print(f"[5] image_guidance={ig} text_guidance={tg} done")
+        grid.save(out_dir / "5_guidance_sweep.png")
+        print(f"[5] saved sweep; rows image_guidance {image_scales}, "
+              f"cols text_guidance {text_scales}")
+
+    print("results in", out_dir.resolve())
+    if failed:
+        sys.exit(1)
 
 def main():
     here = Path(__file__).resolve().parent
@@ -476,9 +603,38 @@ def main():
     ed.add_argument("--engine", choices=["instruct", "inpaint"], default="instruct")
     ed.add_argument("--inpaint_model", default=INPAINT)
 
+    te = sub.add_parser("test", help="check a masked edit (instruct engine); results in --out_dir")
+    te.add_argument("--image", required=True)
+    te.add_argument("--region", default=None)
+    te.add_argument("--change_to", default=None)
+    te.add_argument("--mask", default=None)
+    te.add_argument("--instruction", default=None)
+    te.add_argument("--unet", default=None)
+    te.add_argument("--model_id", default=BASE)
+    te.add_argument("--out_dir", default=str(here / "edit_tests"))
+    te.add_argument("--steps", type=int, default=30)
+    te.add_argument("--size", type=int, default=512)
+    te.add_argument("--seed", type=int, default=0)
+    te.add_argument("--text_guidance", type=float, default=7.5)
+    te.add_argument("--image_guidance", type=float, default=1.5)
+    te.add_argument("--threshold", type=float, default=0.4)
+    te.add_argument("--grow", type=int, default=8)
+    te.add_argument("--feather", type=float, default=3)
+    te.add_argument("--no_enforce", action="store_true")
+    te.add_argument("--erase", action="store_true")
+    te.add_argument("--overlay_only", action="store_true",
+                    help="only check the mask overlay (no editing model download)")
+    te.add_argument("--skip_sweep", action="store_true", help="skip the 9-edit guidance grid")
+    te.add_argument("--image_scales", default="1.0,1.25,1.5")
+    te.add_argument("--text_scales", default="5,7.5,10")
+    te.add_argument("--thumb", type=int, default=256, help="guidance grid thumbnail size")
+
     args = ap.parse_args()
     if args.cmd == "train":
         train(args)
+        return
+    if args.cmd == "test":
+        run_tests(args, ap)
         return
 
     image = ImageOps.exif_transpose(Image.open(args.image)).convert("RGB")
