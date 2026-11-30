@@ -1,6 +1,7 @@
 """Sweep InstructPix2Pix guidance on examples saved in a training evaluation grid."""
 
 import argparse
+from itertools import islice
 from pathlib import Path
 from textwrap import wrap
 
@@ -9,9 +10,10 @@ import torch
 import yaml
 from PIL import Image, ImageDraw
 
+from data import load_ultraedit
 from inference import checkpoint_from_config, prepare_conditioning, sample_image
 from models.baseline import InstructPix2PixModel
-from paths import experiment_output_dir
+from paths import experiment_output_dir, has_saved_unet
 
 
 ROOT = Path(__file__).resolve().parent
@@ -26,6 +28,31 @@ def extract_case(grid, resolution, row):
         grid.crop((column * resolution, y, (column + 1) * resolution, y + resolution))
         for column in range(3)
     )
+
+
+def heldout_cases(config, sweep, grid, resolution):
+    data = config["dataset"]
+    dataset = load_ultraedit(
+        name=data["name"], split=data.get("split", "FreeForm"),
+        resolution=resolution, streaming=True, min_scores=data.get("min_scores"),
+    ).shuffle(buffer_size=int(data.get("shuffle_buffer_size", 1000)),
+              seed=int(config["training"]["seed"]))
+    count = int(sweep["heldout_count"])
+    rows = list(islice(dataset, count))
+    if len(rows) != count:
+        raise RuntimeError(f"Only {len(rows)} held-out rows found; expected {count}")
+    cases = []
+    for index, row in enumerate(rows):
+        source, target, reference = extract_case(grid, resolution, index)
+        for key, saved in (("source", source), ("target", target)):
+            pixels = ((torch.as_tensor(row[key]).float().clamp(-1, 1) + 1) * 127.5)
+            decoded = pixels.permute(1, 2, 0).round().byte().numpy()
+            error = np.abs(decoded.astype(np.int16)
+                           - np.asarray(saved, dtype=np.int16)).mean()
+            if error > 1:
+                raise RuntimeError(f"Held-out {index} {key} differs from saved grid: MAE {error:.2f}")
+        cases.append((index, row["instruction"], source, target, reference))
+    return cases
 
 
 def make_grid(model, source, target, reference, instruction, row, source_scales,
@@ -83,7 +110,10 @@ def main():
     output_root = experiment_output_dir(config, ROOT)
     evaluation_grid = output_root / "evaluation" / sweep["evaluation_grid"]
     output_dir = output_root / "evaluation" / sweep["output_dir"]
-    checkpoint = checkpoint_from_config(config)
+    checkpoint = (output_root / f"epoch-{int(sweep['checkpoint_epoch'])}" / "unet"
+                  if "checkpoint_epoch" in sweep else checkpoint_from_config(config))
+    if not has_saved_unet(checkpoint):
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
     source_scales = [float(value) for value in sweep["source_guidance_scales"]]
     instruction_scales = [float(value) for value in sweep["instruction_guidance_scales"]]
     steps_values = [int(value) for value in sweep["steps"]]
@@ -92,10 +122,13 @@ def main():
 
     with Image.open(evaluation_grid) as image:
         saved_grid = image.convert("RGB")
-    cases = []
-    for case in sweep["cases"]:
-        row = int(case["row"])
-        cases.append((row, case["instruction"], *extract_case(saved_grid, resolution, row)))
+    if "heldout_count" in sweep:
+        cases = heldout_cases(config, sweep, saved_grid, resolution)
+    else:
+        cases = []
+        for case in sweep["cases"]:
+            row = int(case["row"])
+            cases.append((row, case["instruction"], *extract_case(saved_grid, resolution, row)))
 
     if not torch.cuda.is_available():
         raise RuntimeError("This sweep requires a CUDA GPU")

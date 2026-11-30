@@ -1,0 +1,7 @@
+checkpoint_epoch: 3
+evaluation_grid: heldout-epoch-03-step-014064.png
+output_dir: guidance-sweep-epoch-03
+heldout_count: 5
+source_guidance_scales: [1.5, 2.0, 3.0, 5.0]
+instruction_guidance_scales: [5.0, 7.5]
+steps: [30]
