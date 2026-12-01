@@ -1,0 +1,48 @@
+experiment:
+  # Anchored IP2P with a mask input channel, on SEED-Data-Edit multi-turn sessions
+  # plus MagicBrush. Meant to continue from the 5,000-step continuous-seed run
+  # (--resume-from its final/unet); a full pass over the mix, about 13k steps.
+  name: seed_magicbrush_continuous_mask
+  output_dir: checkpoints/seed_magicbrush_continuous_mask
+
+model:
+  type: continuous
+  pretrained: timbrooks/instruct-pix2pix
+  device: cuda
+  # A 13th UNet input carries the edit mask (MagicBrush's annotated region; all
+  # ones for SEED, which has no masks). Its weights start at zero.
+  mask_channel: true
+
+dataset:
+  type: seed_magicbrush
+  name: osunlp/MagicBrush
+  seed_root: seed_data_edit/multi_turn_editing
+  magicbrush_repeat: 3
+  resolution: 256
+  streaming: false
+  num_workers: 4
+
+training:
+  batch_size: 4
+  epochs: 1
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  # A different shuffle from the 5,000-step run (seed 42).
+  seed: 43
+
+  mixed_precision: fp16
+  gradient_accumulation_steps: 2
+  max_grad_norm: null
+  previous_drop_rate: 0.05
+  original_drop_rate: 0.05
+  instruction_drop_rate: 0.05
+  previous_degrade_rate: 0.25
+  # Share of examples whose mask is replaced by "edit anywhere", so the model
+  # also works without a mask.
+  mask_drop_rate: 0.2
+
+inference:
+  num_inference_steps: 30
+  guidance_scale: 7.5
+  image_guidance_scale: 1.5
+  original_guidance_scale: 1.0

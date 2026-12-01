@@ -77,7 +77,7 @@ def resolve_resume_checkpoint(resume_from, output_dir):
 def collate_batch(rows):
     batch = {
         key: torch.stack([torch.as_tensor(row[key]) for row in rows])
-        for key in ("source", "target", "original") if key in rows[0]
+        for key in ("source", "target", "original", "mask") if key in rows[0]
     }
     batch["instruction"] = [row["instruction"] for row in rows]
     return batch
@@ -94,6 +94,8 @@ def build_model(model_type, model_settings, settings, device, resume_checkpoint=
             instruction_drop_rate=float(settings.get("instruction_drop_rate", 0.0)),
             previous_degrade_rate=float(settings.get("previous_degrade_rate", 0.0)),
             model_path=model_path,
+            mask_channel=bool(model_settings.get("mask_channel", False)),
+            mask_drop_rate=float(settings.get("mask_drop_rate", 0.0)),
         )
     return InstructPix2PixModel(
         model_id=model_settings["pretrained"],
@@ -365,7 +367,8 @@ def train(config, resume_from=None, epochs_override=None):
             with autocast:
                 if continuous:
                     original = batch["original"].to(device)
-                    loss = model(original, source, target, batch["instruction"])
+                    mask = batch["mask"].to(device) if "mask" in batch else None
+                    loss = model(original, source, target, batch["instruction"], mask=mask)
                 else:
                     loss = model(source, target, batch["instruction"])
             scaler.scale(loss / accumulation).backward()

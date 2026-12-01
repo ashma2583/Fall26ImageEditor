@@ -139,7 +139,8 @@ def load_magicbrush(resolution=256, streaming=False, name="osunlp/MagicBrush", i
 
     Rows yield `source` (the image this turn edits), `target` and `instruction`.
     With include_original=True they also yield `original`, the session's turn-1
-    source image, for multi-turn models.
+    source image, and `mask`, [1, H, W] with 1 where this turn's edit was drawn,
+    for multi-turn models.
     """
     dataset = load_dataset(
         name,
@@ -161,6 +162,11 @@ def load_magicbrush(resolution=256, streaming=False, name="osunlp/MagicBrush", i
     def to_tensor(img):
         return transform(img.convert("RGB"))
 
+    def to_mask(mask_img):
+        # mask_img is DALL-E 2's inpainting input: the edit region is transparent.
+        alpha = mask_img.getchannel("A").resize((resolution, resolution), PILImage.Resampling.NEAREST)
+        return (torch.from_numpy(np.array(alpha)) < 128).float()[None]
+
     def preprocess(batch):
         return {
             "source": [to_tensor(img) for img in batch["source_img"]],
@@ -172,11 +178,11 @@ def load_magicbrush(resolution=256, streaming=False, name="osunlp/MagicBrush", i
         if include_original and streaming:
             load_originals = partial(_first_turn_sources, name, split, resolution)
             dataset[split] = dataset[split].map(
-                _streaming_preprocess_with_original(to_tensor, load_originals), batched=True, batch_size=16,
+                _streaming_preprocess_with_original(to_tensor, to_mask, load_originals), batched=True, batch_size=16,
                 remove_columns=["img_id", "turn_index", "source_img", "mask_img", "target_img"],
             )
         elif include_original:
-            dataset[split].set_transform(_indexed_preprocess_with_original(dataset[split], to_tensor))
+            dataset[split].set_transform(_indexed_preprocess_with_original(dataset[split], to_tensor, to_mask))
         elif streaming:
             dataset[split] = dataset[split].map(preprocess, batched=True, batch_size=16)
         else:
@@ -212,7 +218,7 @@ def _first_turn_sources(name, split, resolution):
     return originals
 
 
-def _streaming_preprocess_with_original(to_tensor, load_originals):
+def _streaming_preprocess_with_original(to_tensor, to_mask, load_originals):
     # A streamed dataset reads its shards in parallel threads and a shuffle reorders
     # them, so a session's turns do not arrive together. Each turn's original is
     # looked up by img_id instead, from a table built once behind a lock.
@@ -223,9 +229,10 @@ def _streaming_preprocess_with_original(to_tensor, load_originals):
         with lock:
             if not originals:
                 originals.update(load_originals())
-        out = {"source": [], "target": [], "original": [], "instruction": []}
-        rows = zip(batch["img_id"], batch["source_img"], batch["target_img"], batch["instruction"])
-        for img_id, source_img, target_img, instruction in rows:
+        out = {"source": [], "target": [], "original": [], "mask": [], "instruction": []}
+        rows = zip(batch["img_id"], batch["source_img"], batch["target_img"], batch["mask_img"],
+                   batch["instruction"])
+        for img_id, source_img, target_img, mask_img, instruction in rows:
             original = originals.get(img_id)
             if original is None:
                 # A session with no turn 1 in this split.
@@ -234,13 +241,14 @@ def _streaming_preprocess_with_original(to_tensor, load_originals):
             out["target"].append(to_tensor(target_img))
             # Same values as to_tensor: ToTensor's x / 255, then Normalize(0.5, 0.5).
             out["original"].append(original.float() / 127.5 - 1.0)
+            out["mask"].append(to_mask(mask_img))
             out["instruction"].append(instruction)
         return out
 
     return preprocess
 
 
-def _indexed_preprocess_with_original(split, to_tensor):
+def _indexed_preprocess_with_original(split, to_tensor, to_mask):
     # select_columns returns a new dataset, so it is untouched by set_transform.
     sources = split.select_columns(["source_img"])
     first_turn = {}
@@ -258,6 +266,7 @@ def _indexed_preprocess_with_original(split, to_tensor):
             "source": source,
             "target": [to_tensor(img) for img in batch["target_img"]],
             "original": original,
+            "mask": [to_mask(img) for img in batch["mask_img"]],
             "instruction": batch["instruction"],
         }
 
@@ -269,7 +278,8 @@ class SeedMultiTurnEdits(Dataset):
 
     root holds annotations/*.jsonl and the unpacked images/ (scripts/download-seed-job.sh).
     Rows match MagicBrush's continuous rows: `original` is the session's first image,
-    `source` the image this turn edits, plus `target` and `instruction`. Sessions are
+    `source` the image this turn edits, plus `target` and `instruction`; SEED has no
+    masks, so `mask` is all ones ("edit anywhere"). Sessions are
     split into train and holdout by a fixed hash of their first image's path.
     """
 
@@ -336,6 +346,7 @@ class SeedMultiTurnEdits(Dataset):
                     "source": source,
                     "target": self._load(target),
                     "original": source if original == previous else self._load(original),
+                    "mask": torch.ones(1, self.resolution, self.resolution),
                     "instruction": instruction,
                 }
             except OSError as error:

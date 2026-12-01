@@ -228,13 +228,28 @@ class Scorer:
         }
 
 
+def mask_overlay(image, mask):
+    """The image with the mask region tinted red."""
+    tint = Image.blend(image, Image.new("RGB", image.size, (255, 0, 0)), 0.5)
+    return Image.composite(tint, image, mask)
+
+
+def masked_inputs(session):
+    """Each turn's ground-truth input with that turn's mask in red."""
+    inputs = [session["original"]] + [turn[1] for turn in session["turns"][:-1]]
+    return [mask_overlay(image, turn[2]) for image, turn in zip(inputs, session["turns"])]
+
+
 def save_example(session, predictions, path):
-    """Top row: original then ground-truth turns. Bottom row: original then model turns."""
+    """Top row: original then ground-truth turns. Middle row: original then model turns.
+
+    Bottom row: each turn's ground-truth input with its edit mask in red.
+    """
     size = session["original"].width
     columns = 1 + len(predictions)
-    grid = Image.new("RGB", (columns * size, 2 * size + 20), "white")
+    grid = Image.new("RGB", (columns * size, 3 * size + 20), "white")
     draw = ImageDraw.Draw(grid)
-    for row, images in enumerate(([turn[1] for turn in session["turns"]], predictions)):
+    for row, images in enumerate(([turn[1] for turn in session["turns"]], predictions, masked_inputs(session))):
         grid.paste(session["original"], (0, 20 + row * size))
         for column, image in enumerate(images, start=1):
             grid.paste(image, (column * size, 20 + row * size))

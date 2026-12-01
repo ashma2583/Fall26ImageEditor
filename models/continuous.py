@@ -9,17 +9,22 @@ class ContinuousInstructPix2PixModel(nn.Module):
 
     The UNet input is [noisy target | previous turn | original], 12 channels. The
     channels for the original start at zero, so the untrained model matches IP2P.
+    With mask_channel, a 13th channel carries the edit mask (1 = may change), also
+    starting at zero; a mask of all ones means "edit anywhere".
     """
 
     def __init__(self, model_id, device, previous_drop_rate, original_drop_rate,
-                 instruction_drop_rate, previous_degrade_rate=0.0, model_path=None):
+                 instruction_drop_rate, previous_degrade_rate=0.0, model_path=None,
+                 mask_channel=False, mask_drop_rate=0.0):
         super().__init__()
         self.device = torch.device(device)
         self.previous_drop_rate = previous_drop_rate
         self.original_drop_rate = original_drop_rate
         self.instruction_drop_rate = instruction_drop_rate
         self.previous_degrade_rate = previous_degrade_rate
-        rates = (previous_drop_rate, original_drop_rate, instruction_drop_rate, previous_degrade_rate)
+        self.mask_drop_rate = mask_drop_rate
+        rates = (previous_drop_rate, original_drop_rate, instruction_drop_rate, previous_degrade_rate,
+                 mask_drop_rate)
         if not all(0 <= rate <= 1 for rate in rates):
             raise ValueError("Dropout and degrade rates must be between 0 and 1")
         self.tokenizer = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
@@ -30,6 +35,8 @@ class ContinuousInstructPix2PixModel(nn.Module):
         else:
             self.unet = UNet2DConditionModel.from_pretrained(model_path).to(device)
         self.noise_scheduler = DDPMScheduler.from_pretrained(model_id, subfolder="scheduler")
+        # A checkpoint trained with the mask channel keeps it.
+        self.mask_channel = mask_channel or self.unet.conv_in.in_channels == 13
         self._expand_conv_in()
 
         self.vae.requires_grad_(False)
@@ -38,14 +45,15 @@ class ContinuousInstructPix2PixModel(nn.Module):
         self.unet.enable_gradient_checkpointing()
 
     def _expand_conv_in(self):
-        # Accepts SD (4), IP2P (8) or an already-trained continuous (12) UNet.
+        # Accepts SD (4), IP2P (8) or an already-trained continuous (12, or 13 with the mask) UNet.
         old_conv = self.unet.conv_in
-        if old_conv.in_channels == 12:
+        channels = 13 if self.mask_channel else 12
+        if old_conv.in_channels == channels:
             return
-        if old_conv.in_channels not in (4, 8):
-            raise ValueError(f"Expected a 4-, 8- or 12-channel UNet, got {old_conv.in_channels}")
+        if old_conv.in_channels not in (4, 8, 12) or old_conv.in_channels > channels:
+            raise ValueError(f"Cannot turn a {old_conv.in_channels}-channel UNet into a {channels}-channel one")
         new_conv = nn.Conv2d(
-            12, old_conv.out_channels,
+            channels, old_conv.out_channels,
             kernel_size=old_conv.kernel_size,
             stride=old_conv.stride,
             padding=old_conv.padding,
@@ -56,7 +64,7 @@ class ContinuousInstructPix2PixModel(nn.Module):
             if old_conv.bias is not None:
                 new_conv.bias.copy_(old_conv.bias)
         self.unet.conv_in = new_conv
-        self.unet.register_to_config(in_channels=12)
+        self.unet.register_to_config(in_channels=channels)
 
     def encode_condition(self, images):
         # IP2P conditions on the unscaled latent mode, not the scaled diffusion latent.
@@ -90,12 +98,21 @@ class ContinuousInstructPix2PixModel(nn.Module):
         drop = torch.rand(latents.shape[0], device=latents.device) < rate
         return latents.masked_fill(drop[:, None, None, None], 0)
 
-    def forward(self, original, previous, target, instructions):
+    def _mask_latent(self, mask, like):
+        """[B, 1, H, W] pixel mask (None = edit anywhere) -> [B, 1, h, w] at latent size."""
+        if mask is None:
+            return torch.ones_like(like[:, :1])
+        # A latent cell is editable if any pixel of its 8x8 block is.
+        return F.max_pool2d(mask.to(like.device, like.dtype), kernel_size=8)
+
+    def forward(self, original, previous, target, instructions, mask=None):
         """
         original: [B, 3, H, W], the untouched first-turn image, normalized to [-1, 1]
         previous: [B, 3, H, W], the image this turn edits (ground truth or a model rollout)
         target: [B, 3, H, W], normalized to [-1, 1]
         instructions: list[str]
+        mask: optional [B, 1, H, W], 1 where this turn's edit may change the image;
+            used only with the mask channel (None = edit anywhere)
 
         Returns:
             Scalar diffusion training loss.
@@ -122,7 +139,15 @@ class ContinuousInstructPix2PixModel(nn.Module):
         ).long()
         noise = torch.randn_like(target_latents)
         noisy_latents = self.noise_scheduler.add_noise(target_latents, noise, timesteps)
-        model_input = torch.cat([noisy_latents, previous_latents, original_latents], dim=1)
+        inputs = [noisy_latents, previous_latents, original_latents]
+        if self.mask_channel:
+            mask_latents = self._mask_latent(mask, noisy_latents)
+            if self.training and self.mask_drop_rate:
+                # Some examples get "edit anywhere", so the model also works without a mask.
+                drop = torch.rand(mask_latents.shape[0], device=mask_latents.device) < self.mask_drop_rate
+                mask_latents = mask_latents.masked_fill(drop[:, None, None, None], 1)
+            inputs.append(mask_latents)
+        model_input = torch.cat(inputs, dim=1)
         model_pred = self.unet(model_input, timesteps, encoder_hidden_states=text_encodings).sample
         if self.noise_scheduler.config.prediction_type == "v_prediction":
             expected = self.noise_scheduler.get_velocity(target_latents, noise, timesteps)
@@ -139,7 +164,8 @@ class ContinuousInstructPix2PixModel(nn.Module):
         previous: [B, 3, H, W] images in [-1, 1], or the latents a previous edit()
             returned, which skips the VAE round trip between turns
         mask: optional [B, 1, H, W], 1 where the edit may change the image. Outside it
-            the latents follow `previous`, so the edit stays inside the mask.
+            the latents follow `previous`, so the edit stays inside the mask. A model
+            with the mask channel also receives it as input (all ones when None).
         Returns:
             Scaled diffusion latents [B, 4, H/8, W/8]; pass them back as `previous`
             for the next turn, or call decode() to get images.
@@ -160,6 +186,8 @@ class ContinuousInstructPix2PixModel(nn.Module):
         previous_in = torch.cat([zeros, previous_latents, previous_latents, previous_latents])
         original_in = torch.cat([zeros, zeros, original_latents, original_latents])
         text_in = torch.cat([null_text, null_text, null_text, text])
+        # The mask is a spatial prior rather than a guided condition: every pass gets it.
+        mask_in = [torch.cat([self._mask_latent(mask, original_latents)] * 4)] if self.mask_channel else []
 
         scheduler = EulerAncestralDiscreteScheduler.from_config(self.noise_scheduler.config)
         scheduler.set_timesteps(num_inference_steps, device=self.device)
@@ -172,13 +200,12 @@ class ContinuousInstructPix2PixModel(nn.Module):
         latents = noise * scheduler.init_noise_sigma
 
         if mask is not None:
-            # A latent cell is editable if any pixel of its 8x8 block is.
-            editable = F.max_pool2d(mask.to(self.device, dtype), kernel_size=8)
+            editable = self._mask_latent(mask, original_latents)
             source = previous_latents * self.vae.config.scaling_factor
         timesteps = scheduler.timesteps
         for i, t in enumerate(timesteps):
             noisy = scheduler.scale_model_input(torch.cat([latents] * 4), t)
-            model_input = torch.cat([noisy, previous_in, original_in], dim=1)
+            model_input = torch.cat([noisy, previous_in, original_in] + mask_in, dim=1)
             pred = self.unet(model_input, t, encoder_hidden_states=text_in).sample
             uncond, pred_previous, pred_original, pred_full = pred.chunk(4)
             pred = (uncond
