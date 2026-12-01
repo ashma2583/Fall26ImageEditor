@@ -1,0 +1,45 @@
+experiment:
+  # Continuous model on SEED-Data-Edit multi-turn sessions plus MagicBrush.
+  # Training settings follow the first continuous run (no gradient clipping).
+  name: seed_magicbrush_continuous
+  output_dir: checkpoints/seed_magicbrush_continuous
+
+model:
+  type: continuous
+  pretrained: timbrooks/instruct-pix2pix
+  device: cuda
+
+dataset:
+  type: seed_magicbrush
+  name: osunlp/MagicBrush
+  # Unpacked by scripts/download-seed-job.sh; relative paths sit under MDST_OUTPUT_ROOT.
+  seed_root: seed_data_edit/multi_turn_editing
+  # About 78k SEED turns; three copies of MagicBrush's 8.8k keep it about a quarter of the mix.
+  magicbrush_repeat: 3
+  resolution: 256
+  streaming: false
+  num_workers: 4
+
+training:
+  batch_size: 4
+  # One pass over the mix is about 13k optimizer steps; stop at 5k, which is
+  # about as much training as the first continuous run (885 steps x 5 epochs).
+  epochs: 1
+  max_train_steps: 5000
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  seed: 42
+
+  mixed_precision: fp16
+  gradient_accumulation_steps: 2
+  max_grad_norm: null
+  previous_drop_rate: 0.05
+  original_drop_rate: 0.05
+  instruction_drop_rate: 0.05
+  previous_degrade_rate: 0.25
+
+inference:
+  num_inference_steps: 30
+  guidance_scale: 7.5
+  image_guidance_scale: 1.5
+  original_guidance_scale: 1.0

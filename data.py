@@ -1,7 +1,9 @@
+import json
 import os
 import re
 import math
 import threading
+import zlib
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -9,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from datasets import Image, load_dataset
+from PIL import Image as PILImage
+from torch.utils.data import ConcatDataset, Dataset
 from torchvision import transforms
 
 
@@ -258,6 +262,100 @@ def _indexed_preprocess_with_original(split, to_tensor):
         }
 
     return preprocess
+
+
+class SeedMultiTurnEdits(Dataset):
+    """SEED-Data-Edit Part 3 multi-turn sessions, one row per editing turn.
+
+    root holds annotations/*.jsonl and the unpacked images/ (scripts/download-seed-job.sh).
+    Rows match MagicBrush's continuous rows: `original` is the session's first image,
+    `source` the image this turn edits, plus `target` and `instruction`. Sessions are
+    split into train and holdout by a fixed hash of their first image's path.
+    """
+
+    def __init__(self, root, resolution=256, split="train", holdout_fraction=0.05):
+        if split not in ("train", "holdout"):
+            raise ValueError("split must be train or holdout")
+        root = Path(root)
+        annotation_files = sorted((root / "annotations").glob("*.jsonl"))
+        if not annotation_files:
+            raise FileNotFoundError(f"No SEED annotations in {root / 'annotations'}")
+        turns = []
+        for path in annotation_files:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                session = json.loads(line)
+                first = session["source_image"]
+                in_holdout = zlib.crc32(first.encode()) % 1000 < holdout_fraction * 1000
+                if in_holdout != (split == "holdout"):
+                    continue
+                previous, k = first, 1
+                while f"instruction_{k}" in session and f"edit_image_{k}" in session:
+                    target = session[f"edit_image_{k}"]
+                    turns.append((first, previous, target, session[f"instruction_{k}"]))
+                    previous, k = target, k + 1
+
+        # The archive stores each annotated path under images/data/.
+        candidates = [root / "images" / "data", root / "images", root]
+        self.image_root = next((c for c in candidates if (c / turns[0][0]).is_file()), None)
+        if self.image_root is None:
+            raise FileNotFoundError(f"SEED images for {turns[0][0]} not found under {root / 'images'}")
+        exists = {}
+
+        def present(relative):
+            if relative not in exists:
+                exists[relative] = (self.image_root / relative).is_file()
+            return exists[relative]
+
+        self.turns = [turn for turn in turns if all(present(p) for p in turn[:3])]
+        print(f"SEED {split}: {len(self.turns)} turns with all images present "
+              f"({len(turns) - len(self.turns)} skipped)", flush=True)
+        self.resolution = resolution
+        self.transform = transforms.Compose([
+            transforms.Resize((resolution, resolution)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5] * 3, [0.5] * 3),
+        ])
+
+    def __len__(self):
+        return len(self.turns)
+
+    def _load(self, relative):
+        with PILImage.open(self.image_root / relative) as image:
+            # Decode large JPEGs at a reduced scale; the result is resized anyway.
+            image.draft("RGB", (2 * self.resolution, 2 * self.resolution))
+            return self.transform(image.convert("RGB"))
+
+    def __getitem__(self, index):
+        for attempt in range(len(self.turns)):
+            original, previous, target, instruction = self.turns[(index + attempt) % len(self.turns)]
+            try:
+                source = self._load(previous)
+                return {
+                    "source": source,
+                    "target": self._load(target),
+                    "original": source if original == previous else self._load(original),
+                    "instruction": instruction,
+                }
+            except OSError as error:
+                # A truncated or unreadable file; use the next turn instead.
+                print(f"Skipping unreadable SEED image ({error})", flush=True)
+        raise RuntimeError("No readable SEED images")
+
+
+def load_seed_and_magicbrush(seed_root, resolution=256, magicbrush_repeat=1, name="osunlp/MagicBrush"):
+    """SEED-Data-Edit multi-turn turns plus MagicBrush train turns, for the continuous model.
+
+    MagicBrush is repeated magicbrush_repeat times so the smaller dataset, which matches
+    the MagicBrush test set, is not drowned out.
+    """
+    seed = SeedMultiTurnEdits(seed_root, resolution=resolution)
+    magicbrush, _ = load_magicbrush(resolution=resolution, streaming=False, name=name,
+                                    include_original=True)
+    print(f"Training mix: {len(seed)} SEED turns + {magicbrush_repeat} x {len(magicbrush)} "
+          f"MagicBrush turns", flush=True)
+    return ConcatDataset([seed] + [magicbrush] * magicbrush_repeat)
 
 
 def load_ultraedit(

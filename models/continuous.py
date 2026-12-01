@@ -132,12 +132,14 @@ class ContinuousInstructPix2PixModel(nn.Module):
 
     @torch.no_grad()
     def edit(self, original, previous, instructions, num_inference_steps=30, guidance_scale=7.5,
-             image_guidance_scale=1.5, original_guidance_scale=1.0, generator=None):
+             image_guidance_scale=1.5, original_guidance_scale=1.0, generator=None, mask=None):
         """Run one editing turn.
 
         original: [B, 3, H, W] images in [-1, 1]
         previous: [B, 3, H, W] images in [-1, 1], or the latents a previous edit()
             returned, which skips the VAE round trip between turns
+        mask: optional [B, 1, H, W], 1 where the edit may change the image. Outside it
+            the latents follow `previous`, so the edit stays inside the mask.
         Returns:
             Scaled diffusion latents [B, 4, H/8, W/8]; pass them back as `previous`
             for the next turn, or call decode() to get images.
@@ -163,11 +165,18 @@ class ContinuousInstructPix2PixModel(nn.Module):
         scheduler.set_timesteps(num_inference_steps, device=self.device)
         # Draw on the generator's device in float32, as inference.py does, so a seed
         # gives the same starting noise for both models on any device.
-        latents = torch.randn(
+        noise = torch.randn(
             original_latents.shape, generator=generator,
             device=generator.device if generator is not None else self.device, dtype=torch.float32,
-        ).to(self.device, dtype) * scheduler.init_noise_sigma
-        for t in scheduler.timesteps:
+        ).to(self.device, dtype)
+        latents = noise * scheduler.init_noise_sigma
+
+        if mask is not None:
+            # A latent cell is editable if any pixel of its 8x8 block is.
+            editable = F.max_pool2d(mask.to(self.device, dtype), kernel_size=8)
+            source = previous_latents * self.vae.config.scaling_factor
+        timesteps = scheduler.timesteps
+        for i, t in enumerate(timesteps):
             noisy = scheduler.scale_model_input(torch.cat([latents] * 4), t)
             model_input = torch.cat([noisy, previous_in, original_in], dim=1)
             pred = self.unet(model_input, t, encoder_hidden_states=text_in).sample
@@ -177,6 +186,14 @@ class ContinuousInstructPix2PixModel(nn.Module):
                     + original_guidance_scale * (pred_original - pred_previous)
                     + guidance_scale * (pred_full - pred_original))
             latents = scheduler.step(pred, t, latents, generator=generator).prev_sample
+            if mask is not None:
+                # Outside the mask, replace the sample with the input image noised to
+                # the next step's level, and with the input itself after the last step.
+                if i + 1 < len(timesteps):
+                    reference = scheduler.add_noise(source, noise, timesteps[i + 1:i + 2])
+                else:
+                    reference = source
+                latents = editable * latents + (1 - editable) * reference
         return latents
 
     def save_model(self, path):

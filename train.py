@@ -1,7 +1,9 @@
 """Train an InstructPix2Pix model (baseline or continuous) on MagicBrush."""
 
 import argparse
+import os
 import random
+import sys
 from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
@@ -14,7 +16,8 @@ from tqdm.auto import tqdm
 
 from models.baseline import InstructPix2PixModel
 from models.continuous import ContinuousInstructPix2PixModel
-from data import load_instructpix2pix, load_magicbrush, load_magicbrush_validation, load_ultraedit
+from data import (load_instructpix2pix, load_magicbrush, load_magicbrush_validation,
+                  load_seed_and_magicbrush, load_ultraedit)
 from evaluation import evaluate_baseline
 from paths import experiment_output_dir, has_saved_unet
 
@@ -166,14 +169,29 @@ def train(config, resume_from=None, epochs_override=None):
             edit_category=data_settings.get("edit_category"),
             min_scores=data_settings.get("min_scores"),
         )
+    elif dataset_type == "seed_magicbrush" and continuous:
+        # A relative seed_root sits under MDST_OUTPUT_ROOT, where download-seed-job.sh puts it.
+        seed_root = Path(data_settings["seed_root"]).expanduser()
+        if not seed_root.is_absolute():
+            seed_root = Path(os.environ.get("MDST_OUTPUT_ROOT") or ROOT) / seed_root
+        train_dataset = load_seed_and_magicbrush(
+            seed_root,
+            resolution=int(data_settings["resolution"]),
+            magicbrush_repeat=int(data_settings.get("magicbrush_repeat", 1)),
+            name=data_settings.get("name", "osunlp/MagicBrush"),
+        )
     else:
         raise ValueError(f"Unsupported dataset.type {dataset_type!r} for model.type {model_type!r}")
+    # A combined torch dataset has no .shuffle(); the DataLoader shuffles it instead.
+    shuffle_in_loader = False
     if data_settings.get("streaming", False):
         train_dataset = train_dataset.shuffle(
             buffer_size=int(data_settings.get("shuffle_buffer_size", 1000)), seed=data_seed
         )
-    else:
+    elif hasattr(train_dataset, "shuffle"):
         train_dataset = train_dataset.shuffle(seed=data_seed)
+    else:
+        shuffle_in_loader = True
     max_samples = data_settings.get("max_train_samples")
     if max_samples is not None:
         max_samples = int(max_samples)
@@ -226,7 +244,14 @@ def train(config, resume_from=None, epochs_override=None):
             raise RuntimeError("The selected training subset is empty")
         print(f"Materialized {len(train_dataset)} fixed training examples in "
               f"{perf_counter() - materialize_start:.1f}s", flush=True)
-    loader = DataLoader(train_dataset, batch_size=batch_size, collate_fn=collate_batch)
+    num_workers = int(data_settings.get("num_workers", 0))
+    loader = DataLoader(
+        train_dataset, batch_size=batch_size, collate_fn=collate_batch, shuffle=shuffle_in_loader,
+        generator=torch.Generator().manual_seed(data_seed) if shuffle_in_loader else None,
+        num_workers=num_workers,
+        # Forked workers inherit the datasets' on-the-fly transforms, which cannot be pickled.
+        multiprocessing_context="fork" if num_workers and sys.platform == "linux" else None,
+    )
 
     model = build_model(model_type, model_settings, settings, device, resume_checkpoint)
     if resume_checkpoint:
@@ -246,7 +271,9 @@ def train(config, resume_from=None, epochs_override=None):
     model.text_encoder.eval()
     optimizer.zero_grad(set_to_none=True)
     final_epoch = start_epoch + epochs
-    max_grad_norm = float(settings.get("max_grad_norm", 1.0))
+    # training.max_grad_norm: null turns clipping off.
+    max_grad_norm = settings.get("max_grad_norm", 1.0)
+    max_grad_norm = None if max_grad_norm is None else float(max_grad_norm)
     max_train_steps = settings.get("max_train_steps")
     if max_train_steps is not None:
         max_train_steps = int(max_train_steps)
@@ -346,8 +373,9 @@ def train(config, resume_from=None, epochs_override=None):
             batches += 1
             pending += 1
             if pending == accumulation:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.unet.parameters(), max_grad_norm)
+                if max_grad_norm is not None:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.unet.parameters(), max_grad_norm)
                 old_scale = scaler.get_scale()
                 scaler.step(optimizer)
                 scaler.update()
@@ -377,8 +405,9 @@ def train(config, resume_from=None, epochs_override=None):
             for parameter in model.unet.parameters():
                 if parameter.grad is not None:
                     parameter.grad.mul_(accumulation / pending)
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.unet.parameters(), max_grad_norm)
+            if max_grad_norm is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.unet.parameters(), max_grad_norm)
             old_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()

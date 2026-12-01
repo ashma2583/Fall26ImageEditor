@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import yaml
 from datasets import load_dataset
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 from tqdm.auto import tqdm
 from transformers import AutoImageProcessor, AutoModel, CLIPImageProcessor, CLIPModel
 
@@ -25,23 +25,34 @@ from models.continuous import ContinuousInstructPix2PixModel
 
 
 ROOT = Path(__file__).resolve().parent
-METRICS = ("l1", "clip_i", "dino", "drift_l1")
+METRICS = ("l1", "clip_i", "dino", "drift_l1", "drift_mask_l1")
 # Ground-truth pixels this close to the original count as untouched by every edit so far.
 UNCHANGED_THRESHOLD = 0.05
+# Blur radius, in pixels, that softens the inner edge of a mask when compositing.
+MASK_FEATHER = 2
 
 
 def test_sessions(name, resolution, limit=None):
-    """Yield {img_id, original, turns: [(instruction, target), ...]} per test session."""
+    """Yield {img_id, original, turns: [(instruction, target, mask), ...]} per test session.
+
+    mask is an L image, 255 where MagicBrush's annotator allowed this turn's edit.
+    """
     dataset = load_dataset(
         name,
         data_files={"test": "data/test-*"},
         streaming=True,
         token=os.getenv("HF_TOKEN"),
         verification_mode="no_checks",
-    )["test"].select_columns(["img_id", "turn_index", "source_img", "target_img", "instruction"])
+    )["test"].select_columns(
+        ["img_id", "turn_index", "source_img", "target_img", "mask_img", "instruction"])
 
     def resize(img):
         return img.convert("RGB").resize((resolution, resolution), Image.Resampling.BICUBIC)
+
+    def edit_region(mask_img):
+        # mask_img is DALL-E 2's inpainting input: the edit region is transparent.
+        alpha = mask_img.getchannel("A").resize((resolution, resolution), Image.Resampling.NEAREST)
+        return alpha.point(lambda a: 255 if a < 128 else 0)
 
     def sessions():
         # MagicBrush stores each session's turns consecutively, turn 1 first.
@@ -55,7 +66,8 @@ def test_sessions(name, resolution, limit=None):
                   or row["turn_index"] != len(current["turns"]) + 1):
                 # A turn whose earlier turns were not seen.
                 continue
-            current["turns"].append((row["instruction"], resize(row["target_img"])))
+            current["turns"].append(
+                (row["instruction"], resize(row["target_img"]), edit_region(row["mask_img"])))
         if current:
             yield current
 
@@ -72,8 +84,20 @@ def to_pil(images):
     return Image.fromarray(array.round().clip(0, 255).astype(np.uint8))
 
 
+def composite(edited, previous, mask):
+    """Keep `previous` outside the mask, pixel for pixel, and `edited` inside it.
+
+    The blend is softened only on the inside of the mask edge, so no pixel
+    outside the mask changes.
+    """
+    blend = np.asarray(mask.filter(ImageFilter.GaussianBlur(MASK_FEATHER)), np.float32) / 255
+    blend = (blend * (np.asarray(mask) > 127))[..., None]
+    mixed = np.asarray(edited, np.float32) * blend + np.asarray(previous, np.float32) * (1 - blend)
+    return Image.fromarray(mixed.round().astype(np.uint8))
+
+
 def load_editor(config, checkpoint, device, chain, original_guidance_scale=None):
-    """Return edit(original, previous, instruction, seed) -> (image, next previous)."""
+    """Return edit(original, previous, instruction, seed, mask=None) -> (image, next previous)."""
     model_type = config["model"].get("type", "baseline")
     inference = config["inference"]
     steps = int(inference["num_inference_steps"])
@@ -107,20 +131,25 @@ def load_editor(config, checkpoint, device, chain, original_guidance_scale=None)
     if model_type == "continuous":
         settings["original_guidance_scale"] = original_guidance_scale
 
-        def edit(original, previous, instruction, seed):
+        def edit(original, previous, instruction, seed, mask=None):
             # A CPU generator, as in inference.sample_image, so seeds match across models.
             generator = torch.Generator(device="cpu").manual_seed(seed)
             if not torch.is_tensor(previous):
                 previous = to_tensor(previous)
+            if mask is not None:
+                mask = torch.from_numpy(np.asarray(mask, np.float32) / 255)[None, None]
             latents = model.edit(
                 to_tensor(original), previous, [instruction], num_inference_steps=steps,
                 guidance_scale=instruction_scale, image_guidance_scale=image_scale,
-                original_guidance_scale=original_guidance_scale, generator=generator,
+                original_guidance_scale=original_guidance_scale, generator=generator, mask=mask,
             )
             image = to_pil(model.decode(latents.float()))
             return image, latents if chain == "latent" else image
     else:
-        def edit(original, previous, instruction, seed):
+        def edit(original, previous, instruction, seed, mask=None):
+            if mask is not None:
+                raise ValueError("--mask gt needs a continuous model; for plain IP2P with masks, "
+                                 "use configs/continuous.yaml with --checkpoint pretrained")
             conditioning = prepare_conditioning(model, previous, instruction)
             image, latents = sample_image(model, conditioning, steps, instruction_scale, image_scale, seed,
                                           progress=False, return_latents=True)
@@ -130,7 +159,11 @@ def load_editor(config, checkpoint, device, chain, original_guidance_scale=None)
 
 
 class Scorer:
-    """MagicBrush's metrics (L1, CLIP-I, DINO) plus drift in untouched regions."""
+    """MagicBrush's metrics (L1, CLIP-I, DINO) plus drift in untouched regions.
+
+    drift_l1 estimates the untouched region from the ground truth; drift_mask_l1
+    uses the exact region outside every annotated mask so far.
+    """
 
     def __init__(self, device):
         self.device = device
@@ -143,12 +176,15 @@ class Scorer:
         embeddings = torch.nn.functional.normalize(embeddings.float(), dim=-1)
         return (embeddings[0] @ embeddings[1]).item()
 
-    def score(self, prediction, target, original):
+    def score(self, prediction, target, original, edited_so_far):
+        """edited_so_far: boolean [H, W], True inside any of this session's masks up to now."""
         pred = np.asarray(prediction, dtype=np.float32) / 255
         gt = np.asarray(target, dtype=np.float32) / 255
         orig = np.asarray(original, dtype=np.float32) / 255
         unchanged = np.abs(gt - orig).max(axis=-1) < UNCHANGED_THRESHOLD
         drift = np.abs(pred - orig)[unchanged].mean() if unchanged.any() else math.nan
+        outside = ~edited_so_far
+        drift_mask = np.abs(pred - orig)[outside].mean() if outside.any() else math.nan
 
         pair = [prediction, target]
         clip_pixels = self.clip_processor(images=pair, return_tensors="pt").pixel_values.to(self.device)
@@ -160,6 +196,7 @@ class Scorer:
                 self.clip.vision_model(pixel_values=clip_pixels).pooler_output)),
             "dino": self._similarity(self.dino(pixel_values=dino_pixels).last_hidden_state[:, 0]),
             "drift_l1": float(drift),
+            "drift_mask_l1": float(drift_mask),
         }
 
 
@@ -169,11 +206,11 @@ def save_example(session, predictions, path):
     columns = 1 + len(predictions)
     grid = Image.new("RGB", (columns * size, 2 * size + 20), "white")
     draw = ImageDraw.Draw(grid)
-    for row, images in enumerate(([t for _, t in session["turns"]], predictions)):
+    for row, images in enumerate(([turn[1] for turn in session["turns"]], predictions)):
         grid.paste(session["original"], (0, 20 + row * size))
         for column, image in enumerate(images, start=1):
             grid.paste(image, (column * size, 20 + row * size))
-    for column, (instruction, _) in enumerate(session["turns"], start=1):
+    for column, (instruction, *_) in enumerate(session["turns"], start=1):
         draw.text((column * size + 4, 4), f"{column}: {instruction}"[: size // 6], fill="black")
     path.parent.mkdir(parents=True, exist_ok=True)
     grid.save(path)
@@ -194,8 +231,9 @@ def summarize(per_session):
 
 
 def evaluate(config, checkpoint, device, chain, limit, output_dir, save_examples, seed,
-             original_guidance_scale=None):
+             original_guidance_scale=None, use_masks=False):
     edit, settings = load_editor(config, checkpoint, device, chain, original_guidance_scale)
+    settings["mask"] = "gt" if use_masks else "none"
     scorer = Scorer(device)
     sessions = test_sessions(
         config["dataset"].get("name", "osunlp/MagicBrush"), int(config["dataset"]["resolution"]), limit,
@@ -204,11 +242,20 @@ def evaluate(config, checkpoint, device, chain, limit, output_dir, save_examples
     with torch.inference_mode():
         for index, session in enumerate(tqdm(sessions, desc="Sessions", total=limit)):
             previous, predictions, scores = session["original"], [], []
-            for turn, (instruction, target) in enumerate(session["turns"], start=1):
+            last_image = session["original"]
+            edited_so_far = np.zeros(session["original"].size[::-1], dtype=bool)
+            for turn, (instruction, target, mask) in enumerate(session["turns"], start=1):
                 # The same seeds for every model, so runs are directly comparable.
-                image, previous = edit(session["original"], previous, instruction, seed + 100 * index + turn)
+                image, previous = edit(session["original"], previous, instruction, seed + 100 * index + turn,
+                                       mask=mask if use_masks else None)
+                if use_masks:
+                    image = composite(image, last_image, mask)
+                    if not torch.is_tensor(previous):
+                        previous = image
+                last_image = image
+                edited_so_far |= np.asarray(mask) > 127
                 predictions.append(image)
-                scores.append(scorer.score(image, target, session["original"]))
+                scores.append(scorer.score(image, target, session["original"], edited_so_far))
             per_session.append({"img_id": session["img_id"], "turns": scores})
             if index < save_examples:
                 save_example(session, predictions, output_dir / "examples" / f"{index:03d}_{session['img_id']}.png")
@@ -235,7 +282,8 @@ def plot(metrics_paths, output):
         results = json.loads(path.read_text())
         turns = sorted(results["per_turn"], key=int)
         for axis, metric in zip(axes, METRICS):
-            axis.plot([int(t) for t in turns], [results["per_turn"][t][metric] for t in turns],
+            # Runs from before a metric existed have no value for it.
+            axis.plot([int(t) for t in turns], [results["per_turn"][t].get(metric, math.nan) for t in turns],
                       marker="o", label=path.parent.name)
     for axis, metric in zip(axes, METRICS):
         axis.set_title(metric)
@@ -263,6 +311,10 @@ def main():
     parser.add_argument("--limit", type=int, help="Evaluate only the first N sessions")
     parser.add_argument("--steps", type=int, help="Override inference.num_inference_steps")
     parser.add_argument("--original-guidance-scale", type=float, help="Override for the continuous model")
+    parser.add_argument(
+        "--mask", choices=("none", "gt"), default="none",
+        help="gt: restrict each edit to MagicBrush's annotated mask (continuous model only)",
+    )
     parser.add_argument("--save-examples", type=int, default=8, help="Save image strips for the first N sessions")
     parser.add_argument("--device", choices=("cuda", "mps", "cpu"), help="Override model.device")
     parser.add_argument("--output", type=Path, help="Results directory (default: outputs/eval/<run name>)")
@@ -287,12 +339,14 @@ def main():
         run_name += "-latent"
     if args.original_guidance_scale is not None:
         run_name += f"-orig{args.original_guidance_scale:g}"
+    if args.mask == "gt":
+        run_name += "-mask"
     output_dir = args.output or ROOT / "outputs/eval" / run_name
 
     print(f"Checkpoint: {checkpoint}\nDevice: {device}\nOutput: {output_dir}")
     evaluate(
         config, checkpoint, device, args.chain, args.limit, output_dir, args.save_examples,
-        int(config["training"].get("seed", 42)), args.original_guidance_scale,
+        int(config["training"].get("seed", 42)), args.original_guidance_scale, args.mask == "gt",
     )
 
 
