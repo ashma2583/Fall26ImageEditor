@@ -17,7 +17,8 @@ import yaml
 from datasets import load_dataset
 from PIL import Image, ImageDraw, ImageFilter
 from tqdm.auto import tqdm
-from transformers import AutoImageProcessor, AutoModel, CLIPImageProcessor, CLIPModel
+from huggingface_hub import hf_hub_download
+from transformers import AutoImageProcessor, AutoModel, CLIPImageProcessor, CLIPModel, CLIPTokenizer
 
 from inference import checkpoint_from_config, choose_device, prepare_conditioning, sample_image
 from models.baseline import InstructPix2PixModel
@@ -25,7 +26,7 @@ from models.continuous import ContinuousInstructPix2PixModel
 
 
 ROOT = Path(__file__).resolve().parent
-METRICS = ("l1", "clip_i", "dino", "drift_l1", "drift_mask_l1")
+METRICS = ("l1", "clip_i", "dino", "drift_l1", "drift_mask_l1", "l1_in_mask", "clip_t")
 # Ground-truth pixels this close to the original count as untouched by every edit so far.
 UNCHANGED_THRESHOLD = 0.05
 # Blur radius, in pixels, that softens the inner edge of a mask when compositing.
@@ -33,10 +34,14 @@ MASK_FEATHER = 2
 
 
 def test_sessions(name, resolution, limit=None):
-    """Yield {img_id, original, turns: [(instruction, target, mask), ...]} per test session.
+    """Yield {img_id, original, turns: [(instruction, target, mask, description), ...]} per test session.
 
-    mask is an L image, 255 where MagicBrush's annotator allowed this turn's edit.
+    mask is an L image, 255 where MagicBrush's annotator allowed this turn's edit;
+    description is MagicBrush's caption of the edited image (None if missing).
     """
+    descriptions = json.loads(Path(hf_hub_download(
+        name, "test_metadata/local_descriptions.json", repo_type="dataset", token=os.getenv("HF_TOKEN"),
+    )).read_text())
     dataset = load_dataset(
         name,
         data_files={"test": "data/test-*"},
@@ -66,8 +71,10 @@ def test_sessions(name, resolution, limit=None):
                   or row["turn_index"] != len(current["turns"]) + 1):
                 # A turn whose earlier turns were not seen.
                 continue
+            description = descriptions.get(row["img_id"], {}).get(
+                f"{row['img_id']}-output{row['turn_index']}.png")
             current["turns"].append(
-                (row["instruction"], resize(row["target_img"]), edit_region(row["mask_img"])))
+                (row["instruction"], resize(row["target_img"]), edit_region(row["mask_img"]), description))
         if current:
             yield current
 
@@ -98,6 +105,11 @@ def composite(edited, previous, mask):
 
 def load_editor(config, checkpoint, device, chain, original_guidance_scale=None):
     """Return edit(original, previous, instruction, seed, mask=None) -> (image, next previous)."""
+    if checkpoint == "none":
+        # Every turn returns its input unchanged: the score of making no edit at all.
+        def edit(original, previous, instruction, seed, mask=None):
+            return previous, previous
+        return edit, {"model_type": "none", "checkpoint": "none", "chain": chain, "steps": 0}
     model_type = config["model"].get("type", "baseline")
     inference = config["inference"]
     steps = int(inference["num_inference_steps"])
@@ -159,16 +171,20 @@ def load_editor(config, checkpoint, device, chain, original_guidance_scale=None)
 
 
 class Scorer:
-    """MagicBrush's metrics (L1, CLIP-I, DINO) plus drift in untouched regions.
+    """MagicBrush's metrics (L1, CLIP-I, DINO, CLIP-T) plus drift in untouched regions.
 
-    drift_l1 estimates the untouched region from the ground truth; drift_mask_l1
-    uses the exact region outside every annotated mask so far.
+    The whole-image metrics mostly reward leaving the image alone, so two measure
+    the edit itself: l1_in_mask compares output and target inside this turn's mask
+    only, and clip_t is the CLIP similarity between the output and MagicBrush's
+    caption of the edited image. drift_l1 estimates the untouched region from the
+    ground truth; drift_mask_l1 uses the exact region outside every mask so far.
     """
 
     def __init__(self, device):
         self.device = device
         self.clip = CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(device).eval()
         self.clip_processor = CLIPImageProcessor.from_pretrained("openai/clip-vit-base-patch32")
+        self.clip_tokenizer = CLIPTokenizer.from_pretrained("openai/clip-vit-base-patch32")
         self.dino = AutoModel.from_pretrained("facebook/dino-vits16", add_pooling_layer=False).to(device).eval()
         self.dino_processor = AutoImageProcessor.from_pretrained("facebook/dino-vits16")
 
@@ -176,8 +192,11 @@ class Scorer:
         embeddings = torch.nn.functional.normalize(embeddings.float(), dim=-1)
         return (embeddings[0] @ embeddings[1]).item()
 
-    def score(self, prediction, target, original, edited_so_far):
-        """edited_so_far: boolean [H, W], True inside any of this session's masks up to now."""
+    def score(self, prediction, target, original, edited_so_far, turn_mask, description):
+        """edited_so_far: boolean [H, W], True inside any of this session's masks up to now.
+
+        turn_mask: boolean [H, W], this turn's mask; description: caption of the target, or None.
+        """
         pred = np.asarray(prediction, dtype=np.float32) / 255
         gt = np.asarray(target, dtype=np.float32) / 255
         orig = np.asarray(original, dtype=np.float32) / 255
@@ -185,18 +204,27 @@ class Scorer:
         drift = np.abs(pred - orig)[unchanged].mean() if unchanged.any() else math.nan
         outside = ~edited_so_far
         drift_mask = np.abs(pred - orig)[outside].mean() if outside.any() else math.nan
+        in_mask = np.abs(pred - gt)[turn_mask].mean() if turn_mask.any() else math.nan
 
         pair = [prediction, target]
         clip_pixels = self.clip_processor(images=pair, return_tensors="pt").pixel_values.to(self.device)
         dino_pixels = self.dino_processor(images=pair, return_tensors="pt").pixel_values.to(self.device)
+        # get_image_features / get_text_features return a tensor in transformers 4 and an
+        # output object in 5, so project the pooled outputs directly.
+        image_embeddings = self.clip.visual_projection(self.clip.vision_model(pixel_values=clip_pixels).pooler_output)
+        clip_t = math.nan
+        if description:
+            tokens = self.clip_tokenizer([description], padding=True, truncation=True, return_tensors="pt")
+            text_embedding = self.clip.text_projection(self.clip.text_model(**tokens.to(self.device)).pooler_output)
+            clip_t = self._similarity(torch.cat([image_embeddings[:1], text_embedding]))
         return {
             "l1": float(np.abs(pred - gt).mean()),
-            # get_image_features returns a tensor in transformers 4 and an output object in 5.
-            "clip_i": self._similarity(self.clip.visual_projection(
-                self.clip.vision_model(pixel_values=clip_pixels).pooler_output)),
+            "clip_i": self._similarity(image_embeddings),
             "dino": self._similarity(self.dino(pixel_values=dino_pixels).last_hidden_state[:, 0]),
             "drift_l1": float(drift),
             "drift_mask_l1": float(drift_mask),
+            "l1_in_mask": float(in_mask),
+            "clip_t": clip_t,
         }
 
 
@@ -244,7 +272,7 @@ def evaluate(config, checkpoint, device, chain, limit, output_dir, save_examples
             previous, predictions, scores = session["original"], [], []
             last_image = session["original"]
             edited_so_far = np.zeros(session["original"].size[::-1], dtype=bool)
-            for turn, (instruction, target, mask) in enumerate(session["turns"], start=1):
+            for turn, (instruction, target, mask, description) in enumerate(session["turns"], start=1):
                 # The same seeds for every model, so runs are directly comparable.
                 image, previous = edit(session["original"], previous, instruction, seed + 100 * index + turn,
                                        mask=mask if use_masks else None)
@@ -253,9 +281,10 @@ def evaluate(config, checkpoint, device, chain, limit, output_dir, save_examples
                     if not torch.is_tensor(previous):
                         previous = image
                 last_image = image
-                edited_so_far |= np.asarray(mask) > 127
+                turn_mask = np.asarray(mask) > 127
+                edited_so_far |= turn_mask
                 predictions.append(image)
-                scores.append(scorer.score(image, target, session["original"], edited_so_far))
+                scores.append(scorer.score(image, target, session["original"], edited_so_far, turn_mask, description))
             per_session.append({"img_id": session["img_id"], "turns": scores})
             if index < save_examples:
                 save_example(session, predictions, output_dir / "examples" / f"{index:03d}_{session['img_id']}.png")
@@ -289,8 +318,10 @@ def plot(metrics_paths, output):
         axis.set_title(metric)
         axis.set_xlabel("turn")
         axis.xaxis.get_major_locator().set_params(integer=True)
-    axes[0].legend()
-    figure.tight_layout()
+    # One legend under the panels, so it never covers a curve.
+    handles, labels = axes[0].get_legend_handles_labels()
+    figure.legend(handles, labels, loc="lower center", ncol=min(4, len(labels)), frameon=False)
+    figure.tight_layout(rect=(0, 0.08 + 0.05 * ((len(labels) - 1) // 4), 1, 1))
     output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output, dpi=150)
     print(f"Saved {output}")
@@ -301,8 +332,8 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "configs/baseline.yaml")
     parser.add_argument(
         "--checkpoint",
-        help="UNet directory, or 'pretrained' for timbrooks/instruct-pix2pix without fine-tuning "
-             "(default: the latest checkpoint in experiment.output_dir)",
+        help="UNet directory, 'pretrained' for timbrooks/instruct-pix2pix without fine-tuning, or "
+             "'none' to score making no edit at all (default: the latest checkpoint in experiment.output_dir)",
     )
     parser.add_argument(
         "--chain", choices=("pixel", "latent"), default="pixel",
@@ -332,7 +363,7 @@ def main():
         config["inference"]["num_inference_steps"] = args.steps
     device = choose_device(args.device or config["model"]["device"])
     checkpoint = args.checkpoint or checkpoint_from_config(config)
-    run_name = config["experiment"]["name"]
+    run_name = "do_nothing" if checkpoint == "none" else config["experiment"]["name"]
     if checkpoint == "pretrained":
         run_name += "-pretrained"
     if args.chain == "latent":
